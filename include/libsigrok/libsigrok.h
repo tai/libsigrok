@@ -1267,6 +1267,40 @@ enum sr_configkey {
 	 */
 	SR_CONF_GATE_TIME,
 
+	/** ADC precision, in bits. */
+	SR_CONF_ADC_PRECISION,
+
+	/** ADC input channel selection. */
+	SR_CONF_ADC_CHANNEL,
+
+	/** Hardware revision of the device. */
+	SR_CONF_HARDWARE_VERSION,
+
+	/** USB version the device is connected with (2 or 3). */
+	SR_CONF_USB_VERSION,
+
+	/**
+	 * Why the driver stopped the last acquisition on its own:
+	 * 0 = not stopped by the driver, 1 = the device stopped sending
+	 * data early (e.g. the link cannot carry the configured sample rate).
+	 */
+	SR_CONF_LINK_STOP_REASON,
+
+	/**
+	 * Whether a key on the device starts and stops captures. The device
+	 * is told with every start whether a press may end the capture.
+	 */
+	SR_CONF_KEY_START_STOP,
+
+	/**
+	 * Read-only: has the device key been pressed since this was last
+	 * asked? Reading it clears the answer.
+	 */
+	SR_CONF_KEY_PRESSED,
+
+	/** Indicator LED brightness, percent of full scale (0-100). */
+	SR_CONF_LED_BRIGHTNESS,
+
 	/* Update sr_key_info_config[] (hwdriver.c) upon changes! */
 };
 
