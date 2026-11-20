@@ -761,6 +761,14 @@ src_libdrivers_la_SOURCES += \
 	src/hardware/yokogawa-dlm/protocol_wrappers.c \
 	src/hardware/yokogawa-dlm/api.c
 endif
+if HW_WCH_CH32H417_LIBUSB
+src_libdrivers_la_SOURCES += \
+	src/hardware/wch-ch32h417-libusb/libusb_wrapper.h \
+	src/hardware/wch-ch32h417-libusb/libusb_wrapper.c \
+	src/hardware/wch-ch32h417-libusb/protocol.h \
+	src/hardware/wch-ch32h417-libusb/protocol.c \
+	src/hardware/wch-ch32h417-libusb/api.c
+endif
 if HW_ZEROPLUS_LOGIC_CUBE
 src_libdrivers_la_SOURCES += \
 	src/hardware/zeroplus-logic-cube/analyzer.c \
