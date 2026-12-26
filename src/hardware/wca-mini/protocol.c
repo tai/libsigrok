@@ -28,6 +28,8 @@
 #include "replay_init.h"
 
 #define WCA_MINI_CTRL_TIMEOUT_MS	2000
+/* The analog front-end uses relays/muxes; give them time to settle. */
+#define WCA_MINI_REG_DELAY_US		5000
 
 /* -------------------------------------------------------------------------
  * USB control / register transport
@@ -148,6 +150,26 @@ SR_PRIV int wca_mini_i2c_write(struct dev_context *devc, uint16_t widx,
 	return ret;
 }
 
+SR_PRIV int wca_mini_read_mic_volume(struct dev_context *devc, int *volume)
+{
+	uint8_t resp[3];
+	int attempt, ret;
+
+	if (volume)
+		*volume = -1;
+	for (attempt = 0; attempt < 5; attempt++) {
+		ret = wca_mini_ctrl_in(devc, 0xc0, 0x09, 0, 0x2c, resp, 3);
+		if (ret == SR_OK && resp[0] == resp[1] &&
+		    resp[1] == resp[2] && resp[0] <= 100) {
+			if (volume)
+				*volume = resp[0];
+			return SR_OK;
+		}
+		g_usleep(20 * 1000 * (attempt + 1));
+	}
+	return SR_ERR_IO;
+}
+
 SR_PRIV int wca_mini_set_output_state(struct dev_context *devc,
 				      gboolean enable)
 {
@@ -199,29 +221,15 @@ SR_PRIV int wca_mini_is_initialized(struct dev_context *devc,
  * Front-end initialization / configuration
  * ------------------------------------------------------------------------- */
 
-struct wca_default_reg {
-	uint16_t addr;
-	uint16_t value;
-};
+static int wca_mini_write_reg_delay(struct dev_context *devc,
+				    uint16_t addr, uint16_t val)
+{
+	int ret = wca_mini_write_reg(devc, addr, val);
 
-static const struct wca_default_reg wca_default_regs[] = {
-	{ 0x4000, 0x0000 },
-	{ 0x4010, 0x000f },
-	{ 0x4020, 0x0000 },
-	{ 0x4030, 0x0000 },
-	{ 0x4040, 0x0001 },
-	{ 0x4050, 0x0000 },
-	{ 0x4060, 0x000f },
-	{ 0x4070, 0x0000 },
-	{ 0x4080, 0x0004 },
-	{ 0x4090, 0x0000 },
-	{ 0x40a0, 0x0002 },
-	{ 0x40b0, 0x0002 },
-	{ 0x40c0, 0x0002 },
-	{ 0x40d0, 0x0003 },
-	{ 0x40e0, 0x0000 },
-	{ 0x40f0, 0x0002 },
-};
+	if (ret == SR_OK)
+		g_usleep(WCA_MINI_REG_DELAY_US);
+	return ret;
+}
 
 /* Set the tracked hardware state to the baseline defaults. */
 SR_PRIV void wca_mini_mark_baseline(struct dev_context *devc)
@@ -238,35 +246,61 @@ SR_PRIV void wca_mini_mark_baseline(struct dev_context *devc)
 	devc->cur_icp = 0x0000;
 	devc->cur_mask4060 = 0x000f;
 	devc->cur_ext = 0x0004;
-	devc->cur_volume = 84;
+	devc->cur_volume = 0x4f;	/* replay_all.txt ends with I2C 19004f */
 }
 
 SR_PRIV int wca_mini_apply_default_regs(struct dev_context *devc)
 {
-	static const uint8_t i2c_0f_a[3] = { 0x18, 0x80, 0x90 };
-	static const uint8_t i2c_0f_b[3] = { 0x19, 0x7f, 0x60 };
-	static const uint8_t i2c_2c[3] = { 0x19, 0x00, 0x54 };
+	static const uint16_t bits[4] = { 0x0008, 0x0004, 0x0002, 0x0001 };
+	static const struct {
+		uint16_t addr;
+		uint16_t value;
+	} extra[] = {
+		{ 0x4070, 0x0000 },
+		{ 0x4080, 0x0004 },
+		{ 0x4090, 0x0000 },
+		{ 0x40a0, 0x0002 },
+		{ 0x40b0, 0x0002 },
+		{ 0x40c0, 0x0002 },
+		{ 0x40d0, 0x0003 },
+		{ 0x40e0, 0x0000 },
+		{ 0x4010, 0x000f },
+		{ 0x4060, 0x000f },
+	};
+	uint16_t mask = 0;
 	size_t i;
 	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(wca_default_regs); i++) {
-		ret = wca_mini_write_reg(devc, wca_default_regs[i].addr,
-					 wca_default_regs[i].value);
-		if (ret != SR_OK) {
-			sr_err("Failed to write default register 0x%04x.",
-			       wca_default_regs[i].addr);
-			return ret;
-		}
-	}
+	/* Same analog-switch configuration as WCAPRO's default restore,
+	 * with delays because these writes drive relays/muxes. */
+	for (i = 0; i < 4; i++) {
+		uint16_t addr = 0x4000 + i * 0x10;
 
-	g_usleep(2 * 1000);
-	ret = wca_mini_i2c_write(devc, 0x0f, i2c_0f_a, 3);
-	if (ret == SR_OK)
-		ret = wca_mini_i2c_write(devc, 0x0f, i2c_0f_b, 3);
-	if (ret == SR_OK)
-		ret = wca_mini_i2c_write(devc, 0x2c, i2c_2c, 3);
-	if (ret != SR_OK)
-		sr_warn("Default I2C initialization did not complete cleanly.");
+		ret = wca_mini_write_reg_delay(devc, addr, 0);
+		if (ret != SR_OK)
+			return ret;
+	}
+	for (i = 0; i < 4; i++) {
+		mask |= bits[i];
+		ret = wca_mini_write_reg_delay(devc, 0x4040, 0x0002);
+		if (ret != SR_OK)
+			return ret;
+		ret = wca_mini_write_reg_delay(devc, 0x4050, bits[i]);
+		if (ret != SR_OK)
+			return ret;
+		ret = wca_mini_write_reg_delay(devc, 0x4050, 0x0000);
+		if (ret != SR_OK)
+			return ret;
+		ret = wca_mini_write_reg_delay(devc, 0x4060, mask);
+		if (ret != SR_OK)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(extra); i++) {
+		ret = wca_mini_write_reg_delay(devc, extra[i].addr,
+					       extra[i].value);
+		if (ret != SR_OK)
+			return ret;
+	}
 
 	wca_mini_mark_baseline(devc);
 	return SR_OK;
@@ -308,6 +342,7 @@ SR_PRIV int wca_mini_init_sequence(struct dev_context *devc)
 
 	/* The replay ends in the "started" state; return to stopped. */
 	(void)wca_mini_stop_acq(devc);
+	g_usleep(10 * 1000);
 
 	ret = wca_mini_apply_default_regs(devc);
 	if (ret != SR_OK)
@@ -354,7 +389,7 @@ SR_PRIV int wca_mini_apply_hpf(struct dev_context *devc)
 
 	for (i = 0; i < 3; i++) {
 		/* bit1 keeps the ADC pair powered; bit0 enables HPF. */
-		ret = wca_mini_write_reg(devc, hpf_regs[i],
+		ret = wca_mini_write_reg_delay(devc, hpf_regs[i],
 					 0x0002 | (devc->hpf[i] ? 1 : 0));
 		if (ret != SR_OK)
 			return ret;
@@ -409,19 +444,19 @@ SR_PRIV int wca_mini_apply_input_config(struct dev_context *devc)
 			cleared_ac = devc->cur_ac & ~changed & 0x000f;
 			cleared_dc = devc->cur_dc & ~changed & 0x000f;
 
-			if (wca_mini_write_reg(devc, 0x4000, 0) != SR_OK ||
-			    wca_mini_write_reg(devc, 0x4010, cleared_ac) != SR_OK ||
-			    wca_mini_write_reg(devc, 0x4020, cleared_dc) != SR_OK ||
-			    wca_mini_write_reg(devc, 0x4030, 0) != SR_OK)
+			if (wca_mini_write_reg_delay(devc, 0x4000, 0) != SR_OK ||
+			    wca_mini_write_reg_delay(devc, 0x4010, cleared_ac) != SR_OK ||
+			    wca_mini_write_reg_delay(devc, 0x4020, cleared_dc) != SR_OK ||
+			    wca_mini_write_reg_delay(devc, 0x4030, 0) != SR_OK)
 				return SR_ERR_IO;
 
 			if (t_ac != cleared_ac) {
-				if (wca_mini_write_reg(devc, 0x4010, t_ac) != SR_OK ||
-				    wca_mini_write_reg(devc, 0x4000, 0) != SR_OK)
+				if (wca_mini_write_reg_delay(devc, 0x4010, t_ac) != SR_OK ||
+				    wca_mini_write_reg_delay(devc, 0x4000, 0) != SR_OK)
 					return SR_ERR_IO;
 			}
 			if (t_dc != cleared_dc) {
-				if (wca_mini_write_reg(devc, 0x4020, t_dc) != SR_OK)
+				if (wca_mini_write_reg_delay(devc, 0x4020, t_dc) != SR_OK)
 					return SR_ERR_IO;
 			}
 		}
@@ -434,30 +469,30 @@ SR_PRIV int wca_mini_apply_input_config(struct dev_context *devc)
 			uint16_t bit = 1 << (3 - i);
 			uint16_t code = (devc->range_idx[i] == 0) ? 1 : 2;
 
-			if (wca_mini_write_reg(devc, 0x4040, code) != SR_OK ||
-			    wca_mini_write_reg(devc, 0x4050, bit) != SR_OK ||
-			    wca_mini_write_reg(devc, 0x4050, 0) != SR_OK)
+			if (wca_mini_write_reg_delay(devc, 0x4040, code) != SR_OK ||
+			    wca_mini_write_reg_delay(devc, 0x4050, bit) != SR_OK ||
+			    wca_mini_write_reg_delay(devc, 0x4050, 0) != SR_OK)
 				return SR_ERR_IO;
 			if (devc->range_idx[i] == 1)
 				running |= bit;
 			else
 				running &= ~bit;
-			if (wca_mini_write_reg(devc, 0x4060, running) != SR_OK)
+			if (wca_mini_write_reg_delay(devc, 0x4060, running) != SR_OK)
 				return SR_ERR_IO;
 		}
 
 		if (wca_mini_read_reg(devc, 0x4000, &val) != SR_OK)
 			return SR_ERR_IO;
 		if (ci == 1 && t_icp != devc->cur_icp) {
-			if (wca_mini_write_reg(devc, 0x4000, t_icp) != SR_OK)
+			if (wca_mini_write_reg_delay(devc, 0x4000, t_icp) != SR_OK)
 				return SR_ERR_IO;
 		}
 
 		if (wca_mini_read_reg(devc, 0x4080, &val) != SR_OK)
 			return SR_ERR_IO;
 		if (ci == cycles && ext_changed) {
-			if (wca_mini_write_reg(devc, 0x4080, 0) != SR_OK ||
-			    wca_mini_write_reg(devc, 0x4080, t_ext) != SR_OK)
+			if (wca_mini_write_reg_delay(devc, 0x4080, 0) != SR_OK ||
+			    wca_mini_write_reg_delay(devc, 0x4080, t_ext) != SR_OK)
 				return SR_ERR_IO;
 		}
 		if (wca_mini_read_reg(devc, 0x4080, &val) != SR_OK)
@@ -472,7 +507,7 @@ SR_PRIV int wca_mini_apply_input_config(struct dev_context *devc)
 			return ret;
 
 		if (wca_mini_read_reg(devc, 0x4090, &val) != SR_OK ||
-		    wca_mini_write_reg(devc, 0x4090, 0) != SR_OK ||
+		    wca_mini_write_reg_delay(devc, 0x4090, 0) != SR_OK ||
 		    wca_mini_read_reg(devc, 0x4090, &val) != SR_OK)
 			return SR_ERR_IO;
 	}

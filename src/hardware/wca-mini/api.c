@@ -261,7 +261,7 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 			devc->coupling_idx[ci] = WCA_MINI_COUPLING_AC;
 		}
 		devc->ext_coupling_idx = WCA_MINI_COUPLING_AC;
-		devc->mic_volume = 84;
+		devc->mic_volume = 0x4f;
 		devc->sg_enabled = FALSE;
 		devc->sg_waveform = WCA_MINI_WAVE_SINE;
 		devc->sg_freq = 1000.0;
@@ -334,6 +334,18 @@ static int dev_open(struct sr_dev_inst *sdi)
 		libusb_release_interface(usb->devhdl, 0);
 		sr_usb_close(usb);
 		return ret;
+	}
+
+	/* Sync the software MIC volume with what the device retained. */
+	{
+		int volume = -1;
+
+		if (wca_mini_read_mic_volume(devc, &volume) == SR_OK) {
+			devc->mic_volume = volume;
+			devc->cur_volume = (uint8_t)volume;
+		} else {
+			devc->mic_volume = devc->cur_volume;
+		}
 	}
 
 	ret = wca_mini_apply_input_config(devc);

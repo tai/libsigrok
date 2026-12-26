@@ -182,6 +182,7 @@ SR_PRIV int wca_mini_write_reg(struct dev_context *devc, uint16_t addr,
 			       uint16_t val);
 SR_PRIV int wca_mini_i2c_write(struct dev_context *devc, uint16_t widx,
 			       const uint8_t *data, uint16_t len);
+SR_PRIV int wca_mini_read_mic_volume(struct dev_context *devc, int *volume);
 SR_PRIV int wca_mini_set_output_state(struct dev_context *devc,
 				      gboolean enable);
 SR_PRIV int wca_mini_start_acq(struct dev_context *devc);
