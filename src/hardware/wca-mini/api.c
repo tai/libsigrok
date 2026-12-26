@@ -94,7 +94,7 @@ static const char *ext_coupling_values[] = {
 };
 
 static const char *waveform_values[] = {
-	"sine", "square", "triangle", "sawtooth", "dc", "noise",
+	"sine", "square", "triangle", "sawtooth", "dc", "white",
 };
 
 enum wca_group_type {
@@ -154,6 +154,32 @@ static int wca_str_idx_ci(GVariant *data, const char *const *values,
 			return (int)i;
 	}
 	return -1;
+}
+
+/* Accept wca-shell coupling spellings while storing the hardware state. */
+static int wca_coupling_idx_ci(GVariant *data, const char *const *values,
+			       unsigned int n)
+{
+	const char *s;
+	unsigned int i;
+
+	if (!data || !g_variant_is_of_type(data, G_VARIANT_TYPE_STRING))
+		return -1;
+	s = g_variant_get_string(data, NULL);
+	if (!g_ascii_strcasecmp(s, "DC_OFFSET") ||
+	    !g_ascii_strcasecmp(s, "DCOFFSET")) {
+		for (i = 0; i < n; i++) {
+			if (!g_ascii_strcasecmp(values[i], "DC"))
+				return (int)i;
+		}
+	}
+	if (!g_ascii_strcasecmp(s, "ICP2MA")) {
+		for (i = 0; i < n; i++) {
+			if (!g_ascii_strcasecmp(values[i], "ICP"))
+				return (int)i;
+		}
+	}
+	return wca_str_idx_ci(data, values, n);
 }
 
 static void wca_clear_helper(struct dev_context *devc)
@@ -610,7 +636,7 @@ static int config_set(uint32_t key, GVariant *data,
 				return wca_mini_apply_input_config(devc);
 			break;
 		case SR_CONF_COUPLING:
-			ret = wca_str_idx_ci(data,
+			ret = wca_coupling_idx_ci(data,
 				(const char *const *)bnc_coupling_values,
 				ARRAY_SIZE(bnc_coupling_values));
 			if (ret < 0)
@@ -646,7 +672,7 @@ static int config_set(uint32_t key, GVariant *data,
 				return SR_ERR_ARG;
 			break;
 		case SR_CONF_COUPLING:
-			ret = wca_str_idx_ci(data,
+			ret = wca_coupling_idx_ci(data,
 				(const char *const *)ext_coupling_values,
 				ARRAY_SIZE(ext_coupling_values));
 			if (ret < 0)
@@ -704,6 +730,11 @@ static int config_set(uint32_t key, GVariant *data,
 			ret = wca_str_idx_ci(data,
 				(const char *const *)waveform_values,
 				ARRAY_SIZE(waveform_values));
+			if (ret < 0 &&
+			    g_variant_is_of_type(data, G_VARIANT_TYPE_STRING) &&
+			    !g_ascii_strcasecmp(
+				    g_variant_get_string(data, NULL), "noise"))
+				ret = WCA_MINI_WAVE_NOISE;
 			if (ret < 0)
 				return SR_ERR_ARG;
 			devc->sg_waveform = ret;

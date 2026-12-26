@@ -385,28 +385,120 @@ static void wca_mini_target_masks(const struct dev_context *devc,
 SR_PRIV int wca_mini_apply_hpf(struct dev_context *devc)
 {
 	static const uint16_t hpf_regs[3] = { 0x40a0, 0x40b0, 0x40c0 };
+	uint16_t orig[3], want[3];
+	gboolean mismatch = FALSE;
 	int i, ret;
 
 	for (i = 0; i < 3; i++) {
-		/* bit1 keeps the ADC pair powered; bit0 enables HPF. */
-		ret = wca_mini_write_reg_delay(devc, hpf_regs[i],
-					 0x0002 | (devc->hpf[i] ? 1 : 0));
+		ret = wca_mini_read_reg(devc, hpf_regs[i], &orig[i]);
 		if (ret != SR_OK)
-			return ret;
+			return SR_ERR_IO;
+	}
+
+	for (i = 0; i < 3; i++) {
+		/* bit1 keeps the ADC pair powered; bit0 enables HPF. */
+		want[i] = 0x0002 | (devc->hpf[i] ? 1 : 0);
+		ret = wca_mini_write_reg_delay(devc, hpf_regs[i], want[i]);
+		if (ret != SR_OK)
+			goto rollback;
+	}
+
+	for (i = 0; i < 3; i++) {
+		uint16_t got;
+
+		ret = wca_mini_read_reg(devc, hpf_regs[i], &got);
+		if (ret != SR_OK)
+			goto rollback;
+		if (got != want[i]) {
+			sr_err("ADC pair HPF readback mismatch at 0x%04x: "
+			       "expected 0x%04x, read 0x%04x.",
+			       hpf_regs[i], want[i], got);
+			mismatch = TRUE;
+		}
+	}
+	if (!mismatch)
+		return SR_OK;
+
+rollback:
+	for (i = 0; i < 3; i++) {
+		ret = wca_mini_write_reg_delay(devc, hpf_regs[i], orig[i]);
+		if (ret != SR_OK) {
+			sr_err("Failed to restore ADC pair HPF register "
+			       "0x%04x.", hpf_regs[i]);
+			break;
+		}
+	}
+	return SR_ERR_IO;
+}
+
+struct wca_input_desired {
+	int range_idx[4];
+	int coupling_idx[4];
+	int ext_coupling_idx;
+	int mic_volume;
+};
+
+static void wca_mini_save_desired(const struct dev_context *devc,
+				  struct wca_input_desired *state)
+{
+	memcpy(state->range_idx, devc->range_idx, sizeof(state->range_idx));
+	memcpy(state->coupling_idx, devc->coupling_idx,
+	       sizeof(state->coupling_idx));
+	state->ext_coupling_idx = devc->ext_coupling_idx;
+	state->mic_volume = devc->mic_volume;
+}
+
+static void wca_mini_restore_desired(struct dev_context *devc,
+				     const struct wca_input_desired *state)
+{
+	memcpy(devc->range_idx, state->range_idx, sizeof(devc->range_idx));
+	memcpy(devc->coupling_idx, state->coupling_idx,
+	       sizeof(devc->coupling_idx));
+	devc->ext_coupling_idx = state->ext_coupling_idx;
+	devc->mic_volume = state->mic_volume;
+}
+
+static int wca_mini_read_input_regs(struct dev_context *devc, uint16_t regs[7])
+{
+	static const uint16_t addrs[7] = {
+		0x4000, 0x4010, 0x4020, 0x4030, 0x4060, 0x4080, 0x4090,
+	};
+	int i;
+
+	for (i = 0; i < 7; i++) {
+		if (wca_mini_read_reg(devc, addrs[i], &regs[i]) != SR_OK)
+			return SR_ERR_IO;
 	}
 	return SR_OK;
 }
 
-SR_PRIV int wca_mini_apply_input_config(struct dev_context *devc)
+static int wca_mini_apply_input_config_once(struct dev_context *devc,
+					    gboolean verify, gboolean force)
 {
 	uint16_t t_ac, t_dc, t_icp, t_mask4060, t_ext;
+	uint16_t regs[7];
 	uint16_t changed, acdc_changed;
 	gboolean range_changed, coupling_changed, ext_changed;
-	gboolean volume_changed, hardware_changed;
-	int cycles, ci, i, ret;
+	gboolean volume_changed, hardware_changed, mismatch = FALSE;
+	int cycles, ci, i, ret, hw_volume = -1;
 
 	wca_mini_target_masks(devc, &t_ac, &t_dc, &t_icp, &t_mask4060,
 			      &t_ext);
+
+	/* Always use live hardware state, not just cached writes, so that
+	 * external changes and partial writes are detected and corrected. */
+	if (wca_mini_read_input_regs(devc, regs) != SR_OK)
+		return SR_ERR_IO;
+	if (wca_mini_read_mic_volume(devc, &hw_volume) != SR_OK)
+		hw_volume = -1;
+
+	devc->cur_icp = regs[0] & 0x000f;
+	devc->cur_ac = regs[1] & 0x000f;
+	devc->cur_dc = regs[2] & 0x000f;
+	devc->cur_mask4060 = regs[4] & 0x000f;
+	devc->cur_ext = regs[5];
+	if (hw_volume >= 0)
+		devc->cur_volume = (uint8_t)hw_volume;
 
 	range_changed = FALSE;
 	for (i = 0; i < 4; i++) {
@@ -422,8 +514,16 @@ SR_PRIV int wca_mini_apply_input_config(struct dev_context *devc)
 	volume_changed = ((uint8_t)devc->mic_volume != devc->cur_volume);
 	hardware_changed = range_changed || coupling_changed || ext_changed;
 	cycles = hardware_changed ? 2 : (volume_changed ? 1 : 0);
-	if (cycles == 0)
+	if (force && cycles < 1)
+		cycles = 1;
+	if (cycles == 0) {
+		for (i = 0; i < 4; i++) {
+			devc->cur_range_idx[i] = devc->range_idx[i];
+			devc->cur_coupling_idx[i] = devc->coupling_idx[i];
+		}
+		devc->cur_ext_coupling_idx = devc->ext_coupling_idx;
 		return SR_OK;
+	}
 
 	changed = (t_ac ^ devc->cur_ac) | (t_dc ^ devc->cur_dc) |
 		  (t_icp ^ devc->cur_icp);
@@ -512,6 +612,47 @@ SR_PRIV int wca_mini_apply_input_config(struct dev_context *devc)
 			return SR_ERR_IO;
 	}
 
+	if (verify) {
+		static const uint16_t addrs[7] = {
+			0x4000, 0x4010, 0x4020, 0x4030,
+			0x4060, 0x4080, 0x4090,
+		};
+		uint16_t expected[7];
+
+		expected[0] = t_icp;
+		expected[1] = t_ac;
+		expected[2] = t_dc;
+		expected[3] = 0;
+		expected[4] = t_mask4060;
+		expected[5] = t_ext;
+		expected[6] = 0;
+
+		if (wca_mini_read_input_regs(devc, regs) != SR_OK)
+			return SR_ERR_IO;
+		for (i = 0; i < 7; i++) {
+			if (regs[i] != expected[i]) {
+				sr_err("Input configuration verify failed at "
+				       "0x%04x: expected 0x%04x, read 0x%04x.",
+				       addrs[i], expected[i], regs[i]);
+				mismatch = TRUE;
+			}
+		}
+		if (volume_changed) {
+			int vol = -1;
+
+			if (wca_mini_read_mic_volume(devc, &vol) != SR_OK) {
+				sr_warn("MIC volume readback unavailable; "
+					"volume not verified.");
+			} else if (vol != devc->mic_volume) {
+				sr_err("MIC volume verify failed: expected %d, "
+				       "read %d.", devc->mic_volume, vol);
+				mismatch = TRUE;
+			}
+		}
+		if (mismatch)
+			return SR_ERR_IO;
+	}
+
 	for (i = 0; i < 4; i++) {
 		devc->cur_range_idx[i] = devc->range_idx[i];
 		devc->cur_coupling_idx[i] = devc->coupling_idx[i];
@@ -525,6 +666,25 @@ SR_PRIV int wca_mini_apply_input_config(struct dev_context *devc)
 	devc->cur_volume = (uint8_t)devc->mic_volume;
 
 	return SR_OK;
+}
+
+SR_PRIV int wca_mini_apply_input_config(struct dev_context *devc)
+{
+	struct wca_input_desired old;
+	int ret, rb;
+
+	wca_mini_save_desired(devc, &old);
+	ret = wca_mini_apply_input_config_once(devc, TRUE, FALSE);
+	if (ret == SR_OK)
+		return SR_OK;
+
+	wca_mini_restore_desired(devc, &old);
+	rb = wca_mini_apply_input_config_once(devc, FALSE, TRUE);
+	if (rb == SR_OK)
+		sr_warn("Input configuration failed; restored previous state.");
+	else
+		sr_err("Input configuration failed and rollback failed.");
+	return ret;
 }
 
 /* -------------------------------------------------------------------------

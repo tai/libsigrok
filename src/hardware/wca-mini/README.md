@@ -23,7 +23,8 @@ All analog input channels run at the device's fixed 102400 S/s.
 Input channel groups (`ch1`..`ch4`):
 
 - `range`: `0.141`, `1.414` (default), `14.142` V
-- `coupling`: `AC` (default), `DC`, `ICP`
+- `coupling`: `AC` (default), `DC`, `ICP` (the wca-shell spellings
+  `DC_OFFSET` and `ICP2MA` are accepted as aliases for `DC` and `ICP`)
 - `offset`: software DC offset in volts, subtracted after calibration
 - `filter`: ADC pair high-pass / DC-blocking filter on/off (shared by pairs:
   `ch1/ch2`, `ch3/ch4`, `EXT/MIC`)
@@ -36,7 +37,8 @@ Input channel groups (`ch1`..`ch4`):
 `SG` group:
 
 - `enabled`: stream AO while acquiring
-- `pattern`: `sine` (default), `square`, `triangle`, `sawtooth`, `dc`, `noise`
+- `pattern`: `sine` (default), `square`, `triangle`, `sawtooth`, `dc`, `white`
+  (`noise` is accepted as an alias for `white`)
 - `output_frequency`: Hz, 0.001..51200
 - `amplitude`: volts, 0..2.5
 - `offset`: volts, -2.5..2.5
@@ -107,15 +109,37 @@ state left by the replay is preserved (notably the SG output path), and the
 MIC volume is read back from hardware. Hidden/test registers (`0x4030`,
 `0x4070`, `0x40e0`) are kept at 0.
 
+## Configuration verification and rollback
+
+Before changing the input front end, the driver reads the live hardware
+configuration (`0x4000`, `0x4010`, `0x4020`, `0x4030`, `0x4060`, `0x4080`,
+`0x4090`, plus MIC volume), so externally changed registers are detected and
+corrected. After writing, it verifies the same registers (and MIC volume when
+changed) against the requested values. On mismatch or transfer failure the
+previous configuration is restored and the configuration call reports an
+error. ADC-pair HPF registers (`0x40a0`, `0x40b0`, `0x40c0`) are likewise
+read back and rolled back on mismatch. `0x4040` readback remains unreliable
+and is not used to infer the selected range, matching the reference tool's
+`0.141`/`14.142` tracking limitation.
+
 ## Limitations
 
 - Fixed 102400 S/s sample clock; no alternate sample rates.
-- No hardware trigger support; only free-running capture.
-- `MIC` is uncalibrated (raw counts); no MIC gain law conversion.
+- No trigger support; only free-running capture. The reference tool's
+  threshold trigger is host-side and its analog trigger level syntax is not
+  supported by sigrok-cli's trigger parser or PulseView's trigger UI. The
+  wca-shell shell-only tools (`dccal`, `regs`, `regwrite`, `ctl`, `analyze`,
+  `plot`, `liveplot`, raw-block `capture`/`decode`) have no corresponding
+  libsigrok/PulseView interface and are not implemented in the driver.
+- `MIC` is uncalibrated (raw counts); no MIC gain law conversion. The driver
+  preserves the hardware MIC volume on open instead of forcing a default.
 - ADC pair power bits are kept enabled; only the pair high-pass/DC-blocking
-  filter is exposed (`filter`). The filter is shared within each ADC pair.
-- SG waveforms are synthesized on the host; sweep, burst, ramp and file
-  playback from the reference Python tool are not exposed.
+  filter is exposed (`filter`). The filter is shared within each ADC pair, and
+  powering off a pair only zeros its channels, which sigrok channel selection
+  already covers.
+- SG waveforms are synthesized on the host. Sweep, burst, ramp, band-limited
+  noise with selectable band edges, and arbitrary file playback have no
+  standard libsigrok configuration keys and are not exposed.
 - The AD3661 front-panel SG output is a 3.5 mm jack, not the EXT BNC input.
   A 10:1 probe/attenuator used in loopback measures roughly 23x lower than
   the configured SG amplitude; the driver reports calibrated BNC input
