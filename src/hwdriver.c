@@ -282,6 +282,8 @@ static struct sr_key_info sr_key_info_config[] = {
 		"Key pressed", NULL},
 	{SR_CONF_LED_BRIGHTNESS, SR_T_UINT64, "led_brightness",
 		"LED brightness", NULL},
+	{SR_CONF_VOLUME, SR_T_UINT64, "volume",
+		"Volume", NULL},
 	ALL_ZERO
 };
 

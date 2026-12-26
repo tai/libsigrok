@@ -780,6 +780,13 @@ src_libdrivers_la_SOURCES += \
 	src/hardware/yokogawa-dlm/protocol_wrappers.c \
 	src/hardware/yokogawa-dlm/api.c
 endif
+if HW_WCA_MINI
+src_libdrivers_la_SOURCES += \
+	src/hardware/wca-mini/protocol.h \
+	src/hardware/wca-mini/replay_init.h \
+	src/hardware/wca-mini/protocol.c \
+	src/hardware/wca-mini/api.c
+endif
 if HW_WCH_CH32H417_LIBUSB
 src_libdrivers_la_SOURCES += \
 	src/hardware/wch-ch32h417-libusb/libusb_wrapper.h \

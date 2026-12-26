@@ -1301,6 +1301,9 @@ enum sr_configkey {
 	/** Indicator LED brightness, percent of full scale (0-100). */
 	SR_CONF_LED_BRIGHTNESS,
 
+	/** Volume / gain setting, percent of full scale (0-100). */
+	SR_CONF_VOLUME,
+
 	/* Update sr_key_info_config[] (hwdriver.c) upon changes! */
 };
 
