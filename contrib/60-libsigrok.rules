@@ -113,6 +113,9 @@ ATTRS{idVendor}=="2a0e", ATTRS{idProduct}=="0020", ENV{ID_SIGROK}="1"
 # DreamSourceLab DSLogic Basic
 ATTRS{idVendor}=="2a0e", ATTRS{idProduct}=="0021", ENV{ID_SIGROK}="1"
 
+# USB Instruments / EasySync DS1M12A oscilloscope
+ATTRS{idVendor}=="0403", ATTRS{idProduct}=="fac2", ENV{ID_SIGROK}="1"
+
 # Great Scott Gadgets
 # GreatFET One
 ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="60e6", ENV{ID_SIGROK}="1"

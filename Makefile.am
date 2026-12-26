@@ -355,6 +355,12 @@ src_libdrivers_la_SOURCES += \
 	src/hardware/dreamsourcelab-dslogic/protocol.c \
 	src/hardware/dreamsourcelab-dslogic/api.c
 endif
+if HW_DS1M12
+src_libdrivers_la_SOURCES += \
+	src/hardware/ds1m12/protocol.h \
+	src/hardware/ds1m12/protocol.c \
+	src/hardware/ds1m12/api.c
+endif
 if HW_FLUKE_45
 src_libdrivers_la_SOURCES += \
 	src/hardware/fluke-45/protocol.h \
