@@ -788,3 +788,59 @@ void ds1m12_build_scan_packet(const struct dev_context *devc,
 		pkt->max_samples = 8192;
 	}
 }
+
+void ds1m12_ddl_state_command(gboolean active_a, gboolean active_b,
+			      gboolean test_mode, uint8_t out[3])
+{
+	uint8_t low, high;
+
+	low = active_a ? 0x08 : 0x18;
+	high = active_a ? 0x38 : 0x18;
+	if (active_b) {
+		low &= ~0x08;
+		high |= 0x40;
+	}
+	low |= 0x04;
+	high |= 0x04;
+	if (test_mode)
+		high |= 0x80;
+	out[0] = 0x00;
+	out[1] = low;
+	out[2] = high;
+}
+
+int ds1m12_build_ddl_start_packet(const struct dev_context *devc,
+				  uint8_t pkt[15])
+{
+	uint32_t interval_us, p;
+	uint8_t coupling, gain_a, gain_b;
+
+	interval_us = devc->ddl_interval_us;
+	if (interval_us < DS1M12_DDL_MIN_INTERVAL_US ||
+	    interval_us > DS1M12_DDL_MAX_INTERVAL_US)
+		return SR_ERR_ARG;
+	if (devc->ch[0].gain_idx >= 7 || devc->ch[1].gain_idx >= 7)
+		return SR_ERR_ARG;
+
+	p = interval_us - 1;
+	gain_a = (ds1m12_gain_pga_codes[devc->ch[0].gain_idx] & 0x07) | 0x08;
+	gain_b = (ds1m12_gain_pga_codes[devc->ch[1].gain_idx] & 0x07) | 0x08;
+	coupling = (devc->ch[0].ac_coupling ? 0 : 1) |
+		   (devc->ch[1].ac_coupling ? 0 : 2);
+
+	pkt[0] = 0x02;
+	pkt[1] = p & 0xff;
+	pkt[2] = (p >> 8) & 0xff;
+	pkt[3] = 0x08;
+	pkt[4] = (p >> 16) & 0xff;
+	pkt[5] = (p >> 24) & 0xff;
+	pkt[6] = 0x03;
+	pkt[7] = gain_a;
+	pkt[8] = gain_b;
+	pkt[9] = 0x00;
+	pkt[10] = coupling & 0xff;
+	pkt[11] = 0x03;
+	ds1m12_ddl_state_command(devc->ch[0].active, devc->ch[1].active,
+				 devc->test_mode, pkt + 12);
+	return SR_OK;
+}

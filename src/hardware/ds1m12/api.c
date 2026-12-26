@@ -34,6 +34,7 @@ static const uint32_t drvopts[] = {
 
 static const uint32_t devopts[] = {
 	SR_CONF_CONN | SR_CONF_GET,
+	SR_CONF_DEVICE_MODE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_LIMIT_SAMPLES | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_SAMPLERATE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_TRIGGER_SOURCE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
@@ -68,15 +69,24 @@ static const char *test_modes[] = {
 	"Normal", "Test Sawtooth",
 };
 
+static const char *device_modes[] = {
+	"Oscilloscope", "Data Logger",
+};
+
+static const uint64_t logger_samplerates[] = {
+	SR_KHZ(100), SR_KHZ(10), SR_KHZ(1), SR_HZ(100), SR_HZ(10), SR_HZ(1),
+};
+
 static const char *firmware_names[] = {
 	"ds1m12a_1k.rbf",
 	"ds1m12a_2k.rbf",
 	"ds1m12a_4k.rbf",
 	"ds1m12a_8k.rbf",
+	"DDL1M12.rbf",
 };
 
 static const char *size_keys[] = {
-	"1k", "2k", "4k", "8k",
+	"1k", "2k", "4k", "8k", "log1m",
 };
 
 static struct sr_dev_driver ds1m12_driver_info;
@@ -89,6 +99,13 @@ static void ds1m12_dev_clear_cb(struct dev_context *devc)
 	devc->serial = NULL;
 	g_free(devc->raw_buf);
 	devc->raw_buf = NULL;
+	if (devc->ddl_rx)
+		g_byte_array_free(devc->ddl_rx, TRUE);
+	if (devc->ddl_pending)
+		g_byte_array_free(devc->ddl_pending, TRUE);
+	devc->ddl_rx = NULL;
+	devc->ddl_pending = NULL;
+	g_mutex_clear(&devc->ddl_lock);
 	devc->opened = FALSE;
 }
 
@@ -181,6 +198,12 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 		devc->trigger_slope = 0;
 		devc->trigger_level = 0.0;
 		devc->test_mode = FALSE;
+		devc->device_mode = DS1M12_MODE_SCOPE;
+		devc->ddl_interval_us = 1000;
+		devc->ddl_pending_low = -1;
+		g_mutex_init(&devc->ddl_lock);
+		devc->ddl_rx = g_byte_array_new();
+		devc->ddl_pending = g_byte_array_new();
 		for (int i = 0; i < DS1M12_NUM_CHANNELS; i++) {
 			devc->ch[i].gain_idx = 4; /* 2 mV/bit */
 			devc->ch[i].ac_coupling = FALSE;
@@ -295,6 +318,11 @@ static int dev_close(struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc = sdi->priv;
 
+	if (devc->ddl_thread) {
+		g_atomic_int_set((gint *)&devc->ddl_thread_stop, TRUE);
+		g_thread_join(devc->ddl_thread);
+		devc->ddl_thread = NULL;
+	}
 	devc->acq_active = FALSE;
 	ds1m12_ftdi_close(&devc->fa);
 	ds1m12_ftdi_close(&devc->fb);
@@ -343,6 +371,10 @@ static int config_get(uint32_t key, GVariant **data,
 			break;
 		case SR_CONF_SAMPLERATE:
 			*data = g_variant_new_uint64(devc->samplerate);
+			break;
+		case SR_CONF_DEVICE_MODE:
+			*data = g_variant_new_string(
+				device_modes[devc->device_mode]);
 			break;
 		case SR_CONF_LIMIT_SAMPLES:
 			*data = g_variant_new_uint64(devc->limit_samples);
@@ -403,15 +435,65 @@ static int config_set(uint32_t key, GVariant *data,
 
 	if (!cg) {
 		switch (key) {
-		case SR_CONF_SAMPLERATE:
-			if ((idx = std_u64_idx(data,
-					       ARRAY_AND_SIZE(ds1m12_samplerates))) < 0)
+		case SR_CONF_DEVICE_MODE:
+			if ((idx = std_str_idx(data,
+					       ARRAY_AND_SIZE(device_modes))) < 0)
 				return SR_ERR_ARG;
-			devc->interval_idx = idx;
-			devc->samplerate = ds1m12_samplerates[idx];
+			devc->device_mode = idx;
+			if (idx == DS1M12_MODE_LOGGER) {
+				u64 = devc->samplerate;
+				if (u64 < 1 || u64 > 100000)
+					u64 = 1000;
+				{
+					uint32_t iv = (uint32_t)((1000000ULL +
+								  u64 / 2) / u64);
+					if (iv < DS1M12_DDL_MIN_INTERVAL_US)
+						iv = DS1M12_DDL_MIN_INTERVAL_US;
+					if (iv > DS1M12_DDL_MAX_INTERVAL_US)
+						iv = DS1M12_DDL_MAX_INTERVAL_US;
+					devc->ddl_interval_us = iv;
+					devc->samplerate = 1000000 / iv;
+				}
+			} else {
+				GVariant *cur = g_variant_new_uint64(devc->samplerate);
+				idx = std_u64_idx(cur,
+						  ARRAY_AND_SIZE(ds1m12_samplerates));
+				g_variant_unref(cur);
+				if (idx < 0) {
+					devc->interval_idx = 0;
+					devc->samplerate = ds1m12_samplerates[0];
+				} else {
+					devc->interval_idx = idx;
+				}
+			}
+			break;
+		case SR_CONF_SAMPLERATE:
+			if (devc->device_mode == DS1M12_MODE_LOGGER) {
+				uint64_t rate = g_variant_get_uint64(data);
+				uint32_t iv;
+				if (rate < 1 || rate > 100000)
+					return SR_ERR_ARG;
+				iv = (uint32_t)((1000000ULL + rate / 2) / rate);
+				if (iv < DS1M12_DDL_MIN_INTERVAL_US)
+					iv = DS1M12_DDL_MIN_INTERVAL_US;
+				if (iv > DS1M12_DDL_MAX_INTERVAL_US)
+					iv = DS1M12_DDL_MAX_INTERVAL_US;
+				devc->ddl_interval_us = iv;
+				devc->samplerate = 1000000 / iv;
+			} else {
+				if ((idx = std_u64_idx(data,
+						       ARRAY_AND_SIZE(ds1m12_samplerates))) < 0)
+					return SR_ERR_ARG;
+				devc->interval_idx = idx;
+				devc->samplerate = ds1m12_samplerates[idx];
+			}
 			break;
 		case SR_CONF_LIMIT_SAMPLES:
 			u64 = g_variant_get_uint64(data);
+			if (devc->device_mode == DS1M12_MODE_LOGGER) {
+				devc->limit_samples = u64;
+				break;
+			}
 			if (u64 == 0 || u64 > DS1M12_MAX_SAMPLES)
 				return SR_ERR_ARG;
 			if (u64 <= 1024)
@@ -503,8 +585,17 @@ static int config_list(uint32_t key, GVariant **data,
 		case SR_CONF_DEVICE_OPTIONS:
 			return STD_CONFIG_LIST(key, data, sdi, cg, scanopts,
 					       drvopts, devopts);
+		case SR_CONF_DEVICE_MODE:
+			*data = g_variant_new_strv(ARRAY_AND_SIZE(device_modes));
+			break;
 		case SR_CONF_SAMPLERATE:
-			*data = std_gvar_samplerates(ARRAY_AND_SIZE(ds1m12_samplerates));
+			if (sdi && ((struct dev_context *)sdi->priv)->device_mode ==
+			    DS1M12_MODE_LOGGER)
+				*data = std_gvar_samplerates(
+					ARRAY_AND_SIZE(logger_samplerates));
+			else
+				*data = std_gvar_samplerates(
+					ARRAY_AND_SIZE(ds1m12_samplerates));
 			break;
 		case SR_CONF_TRIGGER_SOURCE:
 			*data = g_variant_new_strv(ARRAY_AND_SIZE(trigger_sources));
@@ -618,16 +709,57 @@ static struct sr_channel *ds1m12_get_channel(const struct sr_dev_inst *sdi,
 	return NULL;
 }
 
-static void ds1m12_send_analog_data(const struct sr_dev_inst *sdi)
+static void ds1m12_send_channel_samples(const struct sr_dev_inst *sdi,
+					int ci, const uint16_t *raw,
+					uint32_t n)
 {
 	struct dev_context *devc = sdi->priv;
-	uint32_t n = devc->raw_need / 4;
-	uint16_t *raw_a, *raw_b;
+	struct sr_channel *ch = ds1m12_get_channel(sdi, ci);
 	struct sr_datafeed_packet packet;
 	struct sr_datafeed_analog analog;
 	struct sr_analog_encoding encoding;
 	struct sr_analog_meaning meaning;
 	struct sr_analog_spec spec;
+	float *volts;
+	gboolean max_clip = FALSE, min_clip = FALSE;
+	uint32_t i;
+
+	if (!n || !ch || !ch->enabled)
+		return;
+	volts = g_try_new(float, n);
+	if (!volts) {
+		sr_err("Failed to allocate analog sample buffer.");
+		return;
+	}
+	for (i = 0; i < n; i++)
+		volts[i] = ds1m12_raw_to_volts(devc, ci, raw[i],
+					       &max_clip, &min_clip);
+	if (max_clip || min_clip)
+		sr_dbg("Channel %c clipped (max=%d min=%d).", ci ? 'B' : 'A',
+		       max_clip, min_clip);
+
+	sr_analog_init(&analog, &encoding, &meaning, &spec, 6);
+	meaning.mq = SR_MQ_VOLTAGE;
+	meaning.unit = SR_UNIT_VOLT;
+	meaning.mqflags = devc->ch[ci].ac_coupling ?
+			  SR_MQFLAG_AC : SR_MQFLAG_DC;
+	meaning.channels = g_slist_append(NULL, ch);
+	analog.num_samples = n;
+	analog.data = volts;
+
+	packet.type = SR_DF_ANALOG;
+	packet.payload = &analog;
+	if (sr_session_send(sdi, &packet) != SR_OK)
+		sr_err("Failed to send analog data for channel %s.", ch->name);
+	g_slist_free(meaning.channels);
+	g_free(volts);
+}
+
+static void ds1m12_send_analog_data(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc = sdi->priv;
+	uint32_t n = devc->raw_need / 4;
+	uint16_t *raw_a, *raw_b;
 	int ci;
 
 	raw_a = g_try_new(uint16_t, n);
@@ -640,50 +772,15 @@ static void ds1m12_send_analog_data(const struct sr_dev_inst *sdi)
 	}
 	ds1m12_decode_buffer(devc->raw_buf, n, raw_a, raw_b);
 
-	for (ci = 0; ci < DS1M12_NUM_CHANNELS; ci++) {
-		struct sr_channel *ch = ds1m12_get_channel(sdi, ci);
-		float *volts;
-		gboolean max_clip = FALSE, min_clip = FALSE;
-		uint32_t i;
-
-		if (!ch || !ch->enabled)
-			continue;
-		volts = g_try_new(float, n);
-		if (!volts) {
-			sr_err("Failed to allocate analog sample buffer.");
-			continue;
-		}
-		for (i = 0; i < n; i++) {
-			uint16_t raw = (ci == 0) ? raw_a[i] : raw_b[i];
-			volts[i] = ds1m12_raw_to_volts(devc, ci, raw,
-						       &max_clip, &min_clip);
-		}
-		if (max_clip || min_clip)
-			sr_dbg("Channel %c clipped (max=%d min=%d).", ci ? 'B' : 'A',
-			       max_clip, min_clip);
-
-		sr_analog_init(&analog, &encoding, &meaning, &spec, 6);
-		meaning.mq = SR_MQ_VOLTAGE;
-		meaning.unit = SR_UNIT_VOLT;
-		meaning.mqflags = devc->ch[ci].ac_coupling ?
-				  SR_MQFLAG_AC : SR_MQFLAG_DC;
-		meaning.channels = g_slist_append(NULL, ch);
-		analog.num_samples = n;
-		analog.data = volts;
-
-		packet.type = SR_DF_ANALOG;
-		packet.payload = &analog;
-		if (sr_session_send(sdi, &packet) != SR_OK)
-			sr_err("Failed to send analog data for channel %s.", ch->name);
-		g_slist_free(meaning.channels);
-		g_free(volts);
-	}
+	for (ci = 0; ci < DS1M12_NUM_CHANNELS; ci++)
+		ds1m12_send_channel_samples(sdi, ci,
+					    ci == 0 ? raw_a : raw_b, n);
 
 	g_free(raw_a);
 	g_free(raw_b);
 }
 
-static int ds1m12_poll(int fd, int revents, void *cb_data)
+static int ds1m12_scope_poll(int fd, int revents, void *cb_data)
 {
 	struct sr_dev_inst *sdi = cb_data;
 	struct dev_context *devc = sdi->priv;
@@ -742,6 +839,240 @@ static int ds1m12_poll(int fd, int revents, void *cb_data)
 	return TRUE;
 }
 
+static gpointer ds1m12_ddl_reader_thread(gpointer data)
+{
+	struct sr_dev_inst *sdi = data;
+	struct dev_context *devc = sdi->priv;
+	uint8_t buf[4096];
+
+	while (!g_atomic_int_get((gint *)&devc->ddl_thread_stop)) {
+		size_t want = devc->read_chunk_size;
+		int got = 0, ret;
+
+		if (want > sizeof(buf))
+			want = sizeof(buf);
+		ret = ds1m12_read_b(devc, buf, want, 100, &got);
+		if (ret != SR_OK) {
+			g_mutex_lock(&devc->ddl_lock);
+			devc->ddl_thread_error = TRUE;
+			g_mutex_unlock(&devc->ddl_lock);
+			break;
+		}
+		if (got > 0) {
+			g_mutex_lock(&devc->ddl_lock);
+			g_byte_array_append(devc->ddl_rx, buf, got);
+			g_mutex_unlock(&devc->ddl_lock);
+		}
+	}
+	return NULL;
+}
+
+static int ds1m12_logger_poll(int fd, int revents, void *cb_data)
+{
+	struct sr_dev_inst *sdi = cb_data;
+	struct dev_context *devc = sdi->priv;
+	GArray *raws[2];
+	gboolean err;
+	size_t idx;
+	int low;
+	uint32_t ci;
+
+	(void)fd;
+	(void)revents;
+	if (!devc->acq_active)
+		return FALSE;
+
+	g_mutex_lock(&devc->ddl_lock);
+	if (devc->ddl_rx->len) {
+		g_byte_array_append(devc->ddl_pending, devc->ddl_rx->data,
+				    devc->ddl_rx->len);
+		g_byte_array_set_size(devc->ddl_rx, 0);
+	}
+	err = devc->ddl_thread_error;
+	g_mutex_unlock(&devc->ddl_lock);
+	if (err) {
+		sr_err("USB read error during data-logger streaming.");
+		sr_dev_acquisition_stop(sdi);
+		return FALSE;
+	}
+
+	raws[0] = g_array_new(FALSE, FALSE, sizeof(uint16_t));
+	raws[1] = g_array_new(FALSE, FALSE, sizeof(uint16_t));
+	idx = 0;
+	low = devc->ddl_pending_low;
+	while (idx < devc->ddl_pending->len) {
+		uint8_t byte = devc->ddl_pending->data[idx];
+
+		if (byte & 0x80) {
+			uint16_t raw;
+			int ch_idx;
+			idx++;
+			if (low < 0)
+				continue;
+			raw = ((uint16_t)(byte & 0x3f) << 6) |
+			      (uint16_t)(low & 0x3f);
+			ch_idx = (low & 0x40) ? 1 : 0;
+			if (byte & 0x40)
+				sr_spew("DDL sample flagged missing on channel %c.",
+					ch_idx ? 'B' : 'A');
+			g_array_append_val(raws[ch_idx], raw);
+			low = -1;
+		} else {
+			low = byte;
+			idx++;
+		}
+	}
+	if (idx > 0)
+		g_byte_array_remove_range(devc->ddl_pending, 0, (guint)idx);
+	devc->ddl_pending_low = low;
+
+	for (ci = 0; ci < DS1M12_NUM_CHANNELS; ci++) {
+		uint32_t avail = raws[ci]->len;
+		uint32_t sendn = avail;
+		uint64_t limit = devc->limit_samples;
+
+		if (!devc->ch[ci].active || avail == 0)
+			continue;
+		if (limit > 0) {
+			if (devc->ddl_sent[ci] >= limit)
+				sendn = 0;
+			else if (devc->ddl_sent[ci] + sendn > limit)
+				sendn = (uint32_t)(limit - devc->ddl_sent[ci]);
+		}
+		if (sendn) {
+			ds1m12_send_channel_samples(sdi, (int)ci,
+						    (uint16_t *)raws[ci]->data,
+						    sendn);
+			devc->ddl_sent[ci] += sendn;
+		}
+	}
+	g_array_free(raws[0], TRUE);
+	g_array_free(raws[1], TRUE);
+
+	if (devc->limit_samples > 0) {
+		gboolean done = TRUE;
+		for (ci = 0; ci < DS1M12_NUM_CHANNELS; ci++) {
+			if (devc->ch[ci].active &&
+			    devc->ddl_sent[ci] < devc->limit_samples)
+				done = FALSE;
+		}
+		if (done) {
+			sr_info("Data-logger sample limit reached.");
+			sr_dev_acquisition_stop(sdi);
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+static int ds1m12_poll(int fd, int revents, void *cb_data)
+{
+	struct sr_dev_inst *sdi = cb_data;
+	struct dev_context *devc = sdi->priv;
+
+	if (devc->device_mode == DS1M12_MODE_LOGGER)
+		return ds1m12_logger_poll(fd, revents, cb_data);
+	return ds1m12_scope_poll(fd, revents, cb_data);
+}
+
+static int ds1m12_start_logger(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc = sdi->priv;
+	uint8_t pkt[15], status, clear[3];
+	uint32_t active = 0;
+	int ret;
+	double rate, chunk;
+	uint32_t multiple;
+
+	for (int i = 0; i < DS1M12_NUM_CHANNELS; i++) {
+		if (devc->ch[i].active)
+			active++;
+		if (devc->ch[i].gain_idx >= 7) {
+			sr_err("Data Logger supports gains 0.1..10 mV/bit only.");
+			return SR_ERR_ARG;
+		}
+	}
+	if (!active) {
+		sr_err("At least one analog channel must be enabled.");
+		return SR_ERR_ARG;
+	}
+
+	ret = ds1m12_build_ddl_start_packet(devc, pkt);
+	if (ret != SR_OK)
+		return ret;
+
+	ret = ds1m12_ensure_programmed(sdi, 4);
+	if (ret != SR_OK)
+		return ret;
+
+	ds1m12_b_sync(devc);
+	ds1m12_ddl_state_command(FALSE, FALSE, FALSE, clear);
+	ret = ds1m12_uart_write_b(devc, clear, sizeof(clear));
+	if (ret != SR_OK) {
+		sr_err("Failed to clear DDL state.");
+		return ret;
+	}
+	g_usleep(5000);
+	ret = ds1m12_read_status(devc, &status);
+	if (ret != SR_OK) {
+		sr_err("No DDL status byte from the DS1M12.");
+		return ret;
+	}
+	if ((status & 0xb0) != 0xb0) {
+		sr_err("Unexpected DDL status byte 0x%02x (expected 0xB0 bits; "
+		       "is DDL1M12.rbf loaded?).", status);
+		return SR_ERR;
+	}
+	if (devc->ch[0].active && (status & 0x02)) {
+		sr_err("Channel A ground fuse is blown.");
+		return SR_ERR;
+	}
+	if (devc->ch[1].active && (status & 0x04)) {
+		sr_err("Channel B ground fuse is blown.");
+		return SR_ERR;
+	}
+
+	ret = ds1m12_uart_write_b(devc, pkt, sizeof(pkt));
+	if (ret != SR_OK) {
+		sr_err("Failed to send DDL start configuration.");
+		return ret;
+	}
+
+	rate = (2.0 * active) / (devc->ddl_interval_us * 1e-6);
+	chunk = rate * 0.006;
+	multiple = 2 * active;
+	if (chunk > 4096)
+		chunk = 4096;
+	if (chunk < multiple)
+		chunk = multiple;
+	if (multiple > 1)
+		chunk -= (uint32_t)chunk % multiple;
+	devc->read_chunk_size = (size_t)chunk;
+	devc->read_timeout_ms = 100;
+
+	g_mutex_lock(&devc->ddl_lock);
+	g_byte_array_set_size(devc->ddl_rx, 0);
+	g_mutex_unlock(&devc->ddl_lock);
+	g_byte_array_set_size(devc->ddl_pending, 0);
+	devc->ddl_pending_low = -1;
+	devc->ddl_sent[0] = devc->ddl_sent[1] = 0;
+	devc->ddl_thread_stop = FALSE;
+	devc->ddl_thread_error = FALSE;
+	devc->acq_active = TRUE;
+
+	devc->ddl_thread = g_thread_new("ds1m12-ddl",
+					ds1m12_ddl_reader_thread, (gpointer)sdi);
+	std_session_send_df_header(sdi);
+	sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+			     g_variant_new_uint64(devc->samplerate));
+	sr_session_source_add(sdi->session, -1, 0, 5, ds1m12_poll,
+			      (void *)sdi);
+	sr_info("Data Logger streaming at %" PRIu64 " Hz (interval %u us)%s.",
+		devc->samplerate, devc->ddl_interval_us,
+		devc->limit_samples ? "" : ", unlimited");
+	return SR_OK;
+}
+
 static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc = sdi->priv;
@@ -752,6 +1083,9 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 
 	if (!devc->opened)
 		return SR_ERR;
+
+	if (devc->device_mode == DS1M12_MODE_LOGGER)
+		return ds1m12_start_logger(sdi);
 
 	for (int i = 0; i < DS1M12_NUM_CHANNELS; i++)
 		if (devc->ch[i].active)
@@ -838,10 +1172,32 @@ static int dev_acquisition_stop(struct sr_dev_inst *sdi)
 		return SR_OK;
 	devc->acq_active = FALSE;
 	sr_session_source_remove(sdi->session, -1);
-	g_free(devc->raw_buf);
-	devc->raw_buf = NULL;
-	devc->raw_got = 0;
-	devc->raw_need = 0;
+
+	if (devc->device_mode == DS1M12_MODE_LOGGER) {
+		uint8_t stop[3];
+
+		g_atomic_int_set((gint *)&devc->ddl_thread_stop, TRUE);
+		if (devc->ddl_thread) {
+			g_thread_join(devc->ddl_thread);
+			devc->ddl_thread = NULL;
+		}
+		ds1m12_ddl_state_command(FALSE, FALSE, FALSE, stop);
+		for (int i = 0; i < 2; i++) {
+			ds1m12_uart_write_b(devc, stop, sizeof(stop));
+			g_usleep(20000);
+			ds1m12_drain_b(devc, 20);
+		}
+		g_mutex_lock(&devc->ddl_lock);
+		g_byte_array_set_size(devc->ddl_rx, 0);
+		g_mutex_unlock(&devc->ddl_lock);
+		g_byte_array_set_size(devc->ddl_pending, 0);
+		devc->ddl_pending_low = -1;
+	} else {
+		g_free(devc->raw_buf);
+		devc->raw_buf = NULL;
+		devc->raw_got = 0;
+		devc->raw_need = 0;
+	}
 	std_session_send_df_end(sdi);
 	return SR_OK;
 }
