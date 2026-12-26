@@ -46,7 +46,45 @@ Input channel groups (`ch1`..`ch4`):
 - `output_duty_cycle`: fraction 0..1 (square wave)
 
 Device-wide options: `samplerate` (fixed 102400 Hz, read/list),
-`limit_samples`, `limit_time`/`limit_msec`, `continuous`, `conn`.
+`limit_samples`, `limit_time`/`limit_msec`, `continuous`, `conn`, and the
+software trigger options below.
+
+## Software trigger
+
+The driver implements a host-side analog threshold trigger using the standard
+libsigrok trigger configuration keys (`triggersource`, `triggerslope`,
+`triggerlevel`, `captureratio`). The trigger is evaluated on the calibrated
+analog sample stream; no device trigger registers are written.
+
+- `triggersource`: `none` (default, free-running capture), `ch1`..`ch4`,
+  `EXT`, or `MIC`.
+- `triggerslope`: `r` (rising, default; also accepts `rising`, `rise`, `up`,
+  `+`) or `f` (falling; also accepts `falling`, `fall`, `down`, `-`).
+- `triggerlevel`: threshold in the channel's reported units (volts for
+  calibrated channels, raw signed 24-bit counts for `MIC`), default 0.
+- `captureratio`: percentage of the configured capture window kept before the
+  trigger, 0..100 (default 25).
+
+With `triggersource` other than `none`, samples are buffered until a
+threshold crossing occurs; the pre-trigger window is then emitted, an
+`SR_DF_TRIGGER` packet is sent, and the remaining post-trigger samples are
+streamed. The total captured sample count follows `--samples` (or, when only
+`--time` is used, the derived pre/post window with the time limit also acting
+as the overall timeout while waiting for the trigger). Continuous triggered
+capture has no pre-trigger buffer unless a sample/time limit supplies the
+window size. `triggerlevel` is evaluated against the same conversion
+(calibration and software offset) reported for that channel, and the trigger
+source does not need to be an enabled/displayed channel.
+
+Example: capture 102400 samples (1 s) triggered on ch1 rising through 0 V,
+keeping 25 % pre-trigger and 75 % post-trigger:
+
+```sh
+sigrok-cli-sigrok4u -d wca-mini \
+  -c "channel_group=ch1:range=1.414:coupling=AC" \
+  -c "triggersource=ch1:triggerslope=r:triggerlevel=0:captureratio=25" \
+  -C ch1 --samples 102400 -O analog -o trig.txt
+```
 
 ## Signal generator from sigrok-cli
 
@@ -125,12 +163,14 @@ and is not used to infer the selected range, matching the reference tool's
 ## Limitations
 
 - Fixed 102400 S/s sample clock; no alternate sample rates.
-- No trigger support; only free-running capture. The reference tool's
-  threshold trigger is host-side and its analog trigger level syntax is not
-  supported by sigrok-cli's trigger parser or PulseView's trigger UI. The
-  wca-shell shell-only tools (`dccal`, `regs`, `regwrite`, `ctl`, `analyze`,
-  `plot`, `liveplot`, raw-block `capture`/`decode`) have no corresponding
-  libsigrok/PulseView interface and are not implemented in the driver.
+- Triggering is host-side only (one threshold trigger stage, rising/falling
+  slope, no multi-stage or holdoff logic). The reference tool's `--trigger`
+  syntax is not accepted by sigrok-cli's general trigger parser, so configure
+  triggering through the `triggersource`/`triggerslope`/`triggerlevel`/
+  `captureratio` options above. The wca-shell shell-only tools (`dccal`,
+  `regs`, `regwrite`, `ctl`, `analyze`, `plot`, `liveplot`, raw-block
+  `capture`/`decode`) have no corresponding libsigrok/PulseView interface and
+  are not implemented in the driver.
 - `MIC` is uncalibrated (raw counts); no MIC gain law conversion. The driver
   preserves the hardware MIC volume on open instead of forcing a default.
 - ADC pair power bits are kept enabled; only the pair high-pass/DC-blocking

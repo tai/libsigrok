@@ -1432,6 +1432,168 @@ static void wca_send_batch(const struct sr_dev_inst *sdi,
 	}
 }
 
+SR_PRIV void wca_mini_free_trigger(struct dev_context *devc)
+{
+	g_free(devc->trig_pre);
+	devc->trig_pre = NULL;
+	devc->trig_pre_cap = 0;
+	devc->trig_pre_head = 0;
+	devc->trig_pre_fill = 0;
+	devc->trig_enabled = FALSE;
+	devc->trig_fired = FALSE;
+	devc->trig_have_prev = FALSE;
+	devc->trig_prev = 0.0;
+}
+
+SR_PRIV int wca_mini_prepare_trigger(struct dev_context *devc)
+{
+	uint64_t total = 0, pre = 0;
+
+	wca_mini_free_trigger(devc);
+	if (devc->trig_source <= 0)
+		return SR_OK;
+
+	devc->trig_enabled = TRUE;
+	if (devc->limits.limit_samples) {
+		total = devc->limits.limit_samples;
+	} else if (devc->limits.limit_msec) {
+		total = (devc->limits.limit_msec *
+			 (uint64_t)WCA_MINI_SAMPLERATE) / 1000000;
+	}
+	if (total && devc->capture_ratio) {
+		pre = (total / 100) * devc->capture_ratio +
+		      ((total % 100) * devc->capture_ratio) / 100;
+		if (pre > G_MAXUINT / sizeof(struct wca_mini_rec))
+			return SR_ERR_DATA;
+		devc->trig_pre_cap = (guint)pre;
+		if (devc->trig_pre_cap) {
+			devc->trig_pre = g_try_new0(struct wca_mini_rec,
+						    devc->trig_pre_cap);
+			if (!devc->trig_pre) {
+				wca_mini_free_trigger(devc);
+				return SR_ERR_MALLOC;
+			}
+		}
+	}
+	return SR_OK;
+}
+
+static void wca_mini_send_records(const struct sr_dev_inst *sdi,
+				  const struct wca_mini_rec *recs,
+				  guint count)
+{
+	struct dev_context *devc = sdi->priv;
+
+	if (!count)
+		return;
+	wca_send_batch(sdi, recs, count);
+	sr_sw_limits_update_samples_read(&devc->limits, count);
+}
+
+static void wca_mini_trigger_push(struct dev_context *devc,
+				  const struct wca_mini_rec *rec)
+{
+	if (!devc->trig_pre_cap || !devc->trig_pre)
+		return;
+	devc->trig_pre[devc->trig_pre_head] = *rec;
+	devc->trig_pre_head++;
+	if (devc->trig_pre_head >= devc->trig_pre_cap)
+		devc->trig_pre_head = 0;
+	if (devc->trig_pre_fill < devc->trig_pre_cap)
+		devc->trig_pre_fill++;
+}
+
+static void wca_mini_trigger_emit_pre(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc = sdi->priv;
+	guint first;
+
+	if (!devc->trig_pre_cap || !devc->trig_pre || !devc->trig_pre_fill)
+		return;
+	if (devc->trig_pre_fill < devc->trig_pre_cap) {
+		wca_mini_send_records(sdi, devc->trig_pre,
+				      devc->trig_pre_fill);
+		return;
+	}
+	first = devc->trig_pre_cap - devc->trig_pre_head;
+	if (first)
+		wca_mini_send_records(sdi, devc->trig_pre + devc->trig_pre_head,
+				      first);
+	if (devc->trig_pre_head)
+		wca_mini_send_records(sdi, devc->trig_pre,
+				      devc->trig_pre_head);
+}
+
+static void wca_mini_handle_records(const struct sr_dev_inst *sdi,
+				    const struct wca_mini_rec *batch,
+				    guint count, gboolean final)
+{
+	struct dev_context *devc = sdi->priv;
+	int src;
+	guint i;
+
+	if (!count)
+		return;
+	(void)final;
+	if (!devc->trig_enabled || devc->trig_fired) {
+		wca_mini_send_records(sdi, batch, count);
+		return;
+	}
+
+	src = devc->trig_source - 1;
+	if (src < 0 || src >= WCA_MINI_NUM_CHANNELS) {
+		devc->trig_enabled = FALSE;
+		wca_mini_send_records(sdi, batch, count);
+		return;
+	}
+
+	for (i = 0; i < count; i++) {
+		const struct wca_mini_rec *rec = &batch[i];
+		double cur = wca_convert_value(devc, src, rec->val[src]);
+		gboolean crossing = FALSE;
+
+		if (devc->trig_have_prev) {
+			if (devc->trig_slope == 0) {
+				crossing = (devc->trig_prev < devc->trig_level &&
+					    cur >= devc->trig_level);
+			} else {
+				crossing = (devc->trig_prev > devc->trig_level &&
+					    cur <= devc->trig_level);
+			}
+		}
+		devc->trig_prev = cur;
+		devc->trig_have_prev = TRUE;
+
+		if (crossing &&
+		    (devc->trig_pre_cap == 0 ||
+		     devc->trig_pre_fill >= devc->trig_pre_cap)) {
+			guint post = count - i;
+
+			wca_mini_trigger_emit_pre(sdi);
+			devc->trig_fired = TRUE;
+			sr_info("WCAmini trigger fired on %s (%s, %.9g).",
+				devc->ch[src] ? devc->ch[src]->name : "?",
+				devc->trig_slope == 0 ? "rising" : "falling",
+				devc->trig_level);
+			(void)std_session_send_df_trigger(sdi);
+			if (devc->limits.limit_samples) {
+				uint64_t remain =
+					devc->limits.limit_samples >
+					devc->limits.samples_read ?
+					devc->limits.limit_samples -
+					devc->limits.samples_read : 0;
+
+				if ((uint64_t)post > remain)
+					post = (guint)remain;
+			}
+			if (post)
+				wca_mini_send_records(sdi, &batch[i], post);
+			return;
+		}
+		wca_mini_trigger_push(devc, rec);
+	}
+}
+
 SR_PRIV int wca_mini_process_pending(const struct sr_dev_inst *sdi,
 				     gboolean final)
 {
@@ -1501,11 +1663,9 @@ SR_PRIV int wca_mini_process_pending(const struct sr_dev_inst *sdi,
 			g_array_remove_range(devc->pending, 0, consumed);
 
 		if (count > 0) {
-			wca_send_batch(sdi, batch, count);
+			wca_mini_handle_records(sdi, batch, count, final);
 			devc->last_emitted_ext = batch[count - 1].ext;
 			devc->have_emitted = TRUE;
-			sr_sw_limits_update_samples_read(&devc->limits,
-							 count);
 		}
 
 		pending_len = devc->pending->len;
@@ -1531,6 +1691,7 @@ SR_PRIV int wca_mini_process_pending(const struct sr_dev_inst *sdi,
 
 SR_PRIV void wca_mini_reset_ai_state(struct dev_context *devc)
 {
+	wca_mini_free_trigger(devc);
 	if (devc->pending)
 		g_array_set_size(devc->pending, 0);
 	devc->pending_sorted = TRUE;

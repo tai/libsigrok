@@ -38,6 +38,10 @@ static const uint32_t devopts[] = {
 	SR_CONF_LIMIT_SAMPLES | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_LIMIT_MSEC | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_CONTINUOUS | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_CAPTURE_RATIO | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_TRIGGER_SOURCE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_TRIGGER_SLOPE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_TRIGGER_LEVEL | SR_CONF_GET | SR_CONF_SET,
 };
 
 static const uint32_t devopts_cg_bnc[] = {
@@ -95,6 +99,14 @@ static const char *ext_coupling_values[] = {
 
 static const char *waveform_values[] = {
 	"sine", "square", "triangle", "sawtooth", "dc", "white",
+};
+
+static const char *trigger_source_values[] = {
+	"none", "ch1", "ch2", "ch3", "ch4", "EXT", "MIC",
+};
+
+static const char *trigger_slope_values[] = {
+	"r", "f",
 };
 
 enum wca_group_type {
@@ -157,6 +169,27 @@ static int wca_str_idx_ci(GVariant *data, const char *const *values,
 }
 
 /* Accept wca-shell coupling spellings while storing the hardware state. */
+static int wca_trigger_slope_idx(GVariant *data)
+{
+	const char *s;
+
+	if (!data || !g_variant_is_of_type(data, G_VARIANT_TYPE_STRING))
+		return -1;
+	s = g_variant_get_string(data, NULL);
+	if (!g_ascii_strcasecmp(s, "r") ||
+	    !g_ascii_strcasecmp(s, "rising") ||
+	    !g_ascii_strcasecmp(s, "rise") ||
+	    !g_ascii_strcasecmp(s, "up") || !strcmp(s, "+"))
+		return 0;
+	if (!g_ascii_strcasecmp(s, "f") ||
+	    !g_ascii_strcasecmp(s, "falling") ||
+	    !g_ascii_strcasecmp(s, "fall") ||
+	    !g_ascii_strcasecmp(s, "down") || !strcmp(s, "-"))
+		return 1;
+	return wca_str_idx_ci(data, trigger_slope_values,
+			      ARRAY_SIZE(trigger_slope_values));
+}
+
 static int wca_coupling_idx_ci(GVariant *data, const char *const *values,
 			       unsigned int n)
 {
@@ -194,6 +227,7 @@ static void wca_clear_helper(struct dev_context *devc)
 		g_rand_free(devc->rng);
 		devc->rng = NULL;
 	}
+	wca_mini_free_trigger(devc);
 	wca_mini_free_ai(devc);
 	wca_mini_free_sg(devc);
 }
@@ -295,6 +329,10 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 		devc->sg_offset = 0.0;
 		devc->sg_phase_deg = 0.0;
 		devc->sg_duty = 0.5;
+		devc->trig_source = 0;
+		devc->trig_slope = 0;
+		devc->trig_level = 0.0;
+		devc->capture_ratio = 25;
 		wca_mini_mark_baseline(devc);
 		(void)wca_mini_load_calibration(devc);
 
@@ -496,6 +534,20 @@ static int config_get(uint32_t key, GVariant **data,
 		case SR_CONF_CONTINUOUS:
 			*data = g_variant_new_boolean(devc->continuous);
 			break;
+		case SR_CONF_CAPTURE_RATIO:
+			*data = g_variant_new_uint64(devc->capture_ratio);
+			break;
+		case SR_CONF_TRIGGER_SOURCE:
+			*data = g_variant_new_string(
+				trigger_source_values[devc->trig_source]);
+			break;
+		case SR_CONF_TRIGGER_SLOPE:
+			*data = g_variant_new_string(
+				trigger_slope_values[devc->trig_slope]);
+			break;
+		case SR_CONF_TRIGGER_LEVEL:
+			*data = g_variant_new_double(devc->trig_level);
+			break;
 		default:
 			return SR_ERR_NA;
 		}
@@ -616,6 +668,33 @@ static int config_set(uint32_t key, GVariant *data,
 						       data);
 		case SR_CONF_CONTINUOUS:
 			devc->continuous = g_variant_get_boolean(data);
+			break;
+		case SR_CONF_CAPTURE_RATIO: {
+			uint64_t ratio = g_variant_get_uint64(data);
+
+			if (ratio > 100)
+				return SR_ERR_ARG;
+			devc->capture_ratio = ratio;
+			break;
+		}
+		case SR_CONF_TRIGGER_SOURCE:
+			ret = wca_str_idx_ci(data, trigger_source_values,
+				ARRAY_SIZE(trigger_source_values));
+			if (ret < 0)
+				return SR_ERR_ARG;
+			devc->trig_source = ret;
+			break;
+		case SR_CONF_TRIGGER_SLOPE:
+			ret = wca_trigger_slope_idx(data);
+			if (ret < 0)
+				return SR_ERR_ARG;
+			devc->trig_slope = ret;
+			break;
+		case SR_CONF_TRIGGER_LEVEL:
+			d = g_variant_get_double(data);
+			if (!isfinite(d))
+				return SR_ERR_ARG;
+			devc->trig_level = d;
 			break;
 		default:
 			return SR_ERR_NA;
@@ -827,6 +906,14 @@ static int config_list(uint32_t key, GVariant **data,
 		case SR_CONF_SAMPLERATE:
 			*data = std_gvar_samplerates(ARRAY_AND_SIZE(samplerates));
 			break;
+		case SR_CONF_TRIGGER_SOURCE:
+			*data = g_variant_new_strv(
+				ARRAY_AND_SIZE(trigger_source_values));
+			break;
+		case SR_CONF_TRIGGER_SLOPE:
+			*data = g_variant_new_strv(
+				ARRAY_AND_SIZE(trigger_slope_values));
+			break;
 		default:
 			return SR_ERR_NA;
 		}
@@ -1023,6 +1110,9 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	if (ai_enabled) {
 		wca_mini_reset_ai_state(devc);
 		ret = wca_mini_prepare_ai(devc);
+		if (ret != SR_OK)
+			goto err;
+		ret = wca_mini_prepare_trigger(devc);
 		if (ret != SR_OK)
 			goto err;
 	}

@@ -130,6 +130,12 @@ struct dev_context {
 	double sg_phase_deg;
 	double sg_duty;
 
+	/* Host-side analog trigger configuration. */
+	int trig_source;	/* 0=none, 1..6=ch1..4/EXT/MIC */
+	int trig_slope;		/* 0=rising, 1=falling */
+	double trig_level;
+	uint64_t capture_ratio;	/* pre-trigger percentage, 0..100 */
+
 	/* Acquisition state. */
 	struct sr_sw_limits limits;
 	gboolean continuous;
@@ -141,6 +147,16 @@ struct dev_context {
 	gboolean sg_started;
 	gboolean sg_only;
 	gboolean xfer_error;
+
+	/* Trigger streaming state. */
+	gboolean trig_enabled;
+	gboolean trig_fired;
+	gboolean trig_have_prev;
+	double trig_prev;
+	struct wca_mini_rec *trig_pre;
+	guint trig_pre_cap;
+	guint trig_pre_head;
+	guint trig_pre_fill;
 
 	/* Analog input streaming. */
 	struct libusb_transfer *in_xfers[WCA_MINI_AI_NUM_XFERS];
@@ -204,6 +220,8 @@ SR_PRIV void wca_mini_free_ai(struct dev_context *devc);
 SR_PRIV void wca_mini_reset_ai_state(struct dev_context *devc);
 SR_PRIV int wca_mini_process_pending(const struct sr_dev_inst *sdi,
 				     gboolean final);
+SR_PRIV int wca_mini_prepare_trigger(struct dev_context *devc);
+SR_PRIV void wca_mini_free_trigger(struct dev_context *devc);
 
 SR_PRIV int wca_mini_prepare_sg(struct dev_context *devc);
 SR_PRIV int wca_mini_submit_sg(struct dev_context *devc);
