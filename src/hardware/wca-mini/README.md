@@ -116,6 +116,10 @@ MIC volume is read back from hardware. Hidden/test registers (`0x4030`,
   filter is exposed (`filter`). The filter is shared within each ADC pair.
 - SG waveforms are synthesized on the host; sweep, burst, ramp and file
   playback from the reference Python tool are not exposed.
+- The AD3661 front-panel SG output is a 3.5 mm jack, not the EXT BNC input.
+  A 10:1 probe/attenuator used in loopback measures roughly 23x lower than
+  the configured SG amplitude; the driver reports calibrated BNC input
+  voltage, so apply any probe correction on the user side.
 - SG finite `--samples` and `--time` limits stop at chunk boundaries; the
   queued idle chunk adds up to one 65532-byte (≈107 ms) 0 V tail.
 - Channel 1..4 BNC input range and coupling settings are applied through the
