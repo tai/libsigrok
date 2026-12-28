@@ -125,7 +125,9 @@ sigrok-cli-sigrok4u -d ni-usb6008 -c "device_mode=DIFF:range=1.25" \
 - Triggering is not implemented in this driver (no software or hardware
   trigger support yet).
 - No per-device calibration/EEPROM handling.  Differential and RSE voltage
-  formulas are nominal.  Analog output scaling is not calibrated.
+  formulas are nominal.  Analog output scaling is not calibrated (standalone
+  loopback measured about -0.195 V .. +4.620 V for codes 0..4095 on the test
+  unit; the libsigrok driver does not expose AO).
 - Each enabled channel set is configured with one common range; per-channel
   ranges are not supported by the command sequence used here.
 - A malformed/truncated command can lock up the firmware's USB stack; recovery
@@ -134,17 +136,17 @@ sigrok-cli-sigrok4u -d ni-usb6008 -c "device_mode=DIFF:range=1.25" \
   driver only emits fixed, length-validated packets.
 - Sample requests are limited to 1024 samples/channel and 4096 response bytes.
   A 2048-sample single-channel request returned no data in hardware tests.
-- Live capture through this libsigrok driver still needs validation after a
-  physical replug; the underlying command sequence was verified with the
-  standalone Python library before the device hung on an unrelated malformed
-  probe.  USB-6009 support is inferred from the shared protocol and is
-  untested.
+- USB-6009 support is inferred from the shared protocol and is untested.
 
 ## Verification status
 
 - Packet construction and conversion math: covered by tests in
   `~/Work/ni-usb6008/tests/`.
-- Protocol commands (AI setup/sample bursts, DIO, AO ACK): verified against
-  hardware with the Python library prior to the USB firmware hang.
-- Driver: compiles and integrates with libsigrok; live hardware capture is
-  pending a physical USB power cycle.
+- Protocol commands were verified against hardware with the standalone Python
+  library: AI setup/sample bursts and multi-batch captures, DIO read/config/
+  write with P0.0->P0.1 loopback, and AO0->AI0 loopback (codes 0..4095).
+- libsigrok driver live captures passed on a USB-6008 (firmware 1.03):
+  RSE 1/2/8 channels, DIFF AI0/AI1 at +/-1.25 V and +/-10 V, multi-batch
+  captures, integer rate decimation, sample/time limits, start/stop via
+  session limits, and device recovery after physical power cycling via the
+  CT-3USB1HUB UART.
