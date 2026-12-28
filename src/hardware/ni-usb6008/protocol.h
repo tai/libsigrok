@@ -81,6 +81,7 @@ struct dev_context {
 	gboolean xfer_done;
 	int xfer_status;
 	int xfer_actual;
+	int zlp_count;
 
 	int active_count;
 	int active_ch[NI_USB6008_NUM_CHANNELS];

@@ -61,9 +61,11 @@ enabled the valid rates are 2500, 1250, 625, 500, 250, 125, 100, 50, 25, 20,
 
 The protocol transfers AI data in host-requested batches of at most 1024
 samples/channel and 4096 response bytes (256 rows for 8 channels, 1024 rows
-for 1 channel).  A new sample request is issued after each batch completes,
-so there is a small host/USB gap between batches (roughly sub-millisecond to
-a millisecond) and timestamps use the nominal configured sample rate.  The
+for 1 channel).  Each AI bulk response is followed by a zero-length packet
+(ZLP); the driver transparently consumes the ZLP and continues the next
+batch.  A new sample request is issued after each batch completes, so there is
+a small host/USB gap between batches (a few milliseconds) and timestamps use
+the nominal configured sample rate.  The
 device's hardware-timed/continuous path (generic opcodes `0x16` / `0x09` /
 `0x0a` seen in firmware) has not been verified and is not used.
 

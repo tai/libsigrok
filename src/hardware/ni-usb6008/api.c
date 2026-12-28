@@ -548,22 +548,45 @@ static int ni_usb6008_poll(int fd, int revents, void *cb_data)
 
 	if (devc->xfer_done && !devc->acq_stopping) {
 		devc->xfer_done = FALSE;
-		ret = ni_usb6008_process_ai_transfer(sdi);
-		if (ret != SR_OK) {
-			sr_err("Analog input acquisition failed.");
-			devc->acq_stopping = TRUE;
-		} else if (sr_sw_limits_check(&devc->limits)) {
-			devc->acq_stopping = TRUE;
-		}
-
-		if (!devc->acq_stopping) {
-			ret = ni_usb6008_send_sample_request(
-				devc, (uint32_t)devc->chunk_rows);
-			if (ret == SR_OK)
-				ret = ni_usb6008_submit_ai_transfer(devc);
-			if (ret != SR_OK) {
-				sr_err("Failed to queue next AI batch.");
+		/*
+		 * The firmware terminates every AI bulk response with a
+		 * zero-length packet.  When a following sample request is
+		 * already in flight, the first transfer often completes with
+		 * that ZLP; resubmit for the actual data without issuing
+		 * another sample request.
+		 */
+		if (devc->xfer_status == LIBUSB_TRANSFER_COMPLETED &&
+		    devc->xfer_actual == 0) {
+			devc->zlp_count++;
+			if (devc->zlp_count > 4) {
+				sr_err("Too many zero-length AI transfers.");
 				devc->acq_stopping = TRUE;
+			} else {
+				ret = ni_usb6008_submit_ai_transfer(devc);
+				if (ret != SR_OK) {
+					sr_err("Failed to resubmit AI transfer.");
+					devc->acq_stopping = TRUE;
+				}
+			}
+		} else {
+			devc->zlp_count = 0;
+			ret = ni_usb6008_process_ai_transfer(sdi);
+			if (ret != SR_OK) {
+				sr_err("Analog input acquisition failed.");
+				devc->acq_stopping = TRUE;
+			} else if (sr_sw_limits_check(&devc->limits)) {
+				devc->acq_stopping = TRUE;
+			}
+
+			if (!devc->acq_stopping) {
+				ret = ni_usb6008_send_sample_request(
+					devc, (uint32_t)devc->chunk_rows);
+				if (ret == SR_OK)
+					ret = ni_usb6008_submit_ai_transfer(devc);
+				if (ret != SR_OK) {
+					sr_err("Failed to queue next AI batch.");
+					devc->acq_stopping = TRUE;
+				}
 			}
 		}
 	}
@@ -678,6 +701,7 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 
 	devc->xfer_pending = FALSE;
 	devc->xfer_done = FALSE;
+	devc->zlp_count = 0;
 	devc->acq_stopping = FALSE;
 	devc->acq_finishing = FALSE;
 	devc->acq_active = TRUE;
