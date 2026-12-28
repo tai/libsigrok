@@ -222,6 +222,10 @@ ATTRS{idVendor}=="067b", ATTRS{idProduct}=="2303", ENV{ID_SIGROK}="1"
 # Microchip PICkit2
 ATTRS{idVendor}=="04d8", ATTRS{idProduct}=="0033", ENV{ID_SIGROK}="1"
 
+# National Instruments USB-6008 / USB-6009
+ATTRS{idVendor}=="3923", ATTRS{idProduct}=="717a", ENV{ID_SIGROK}="1"
+ATTRS{idVendor}=="3923", ATTRS{idProduct}=="717b", ENV{ID_SIGROK}="1"
+
 # Openbench Logic Sniffer
 ATTRS{idVendor}=="04d8", ATTRS{idProduct}=="000a", ENV{ID_SIGROK}="1"
 

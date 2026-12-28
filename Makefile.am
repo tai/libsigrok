@@ -592,6 +592,12 @@ src_libdrivers_la_SOURCES += \
 	src/hardware/motech-lps-30x/protocol.c \
 	src/hardware/motech-lps-30x/api.c
 endif
+if HW_NI_USB6008
+src_libdrivers_la_SOURCES += \
+	src/hardware/ni-usb6008/protocol.h \
+	src/hardware/ni-usb6008/protocol.c \
+	src/hardware/ni-usb6008/api.c
+endif
 if HW_NORMA_DMM
 src_libdrivers_la_SOURCES += \
 	src/hardware/norma-dmm/protocol.h \
